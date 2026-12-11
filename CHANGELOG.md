@@ -1,0 +1,23 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases follow
+[Semantic Versioning](https://semver.org/).
+
+## Unreleased
+
+### Added
+
+- Initial `no_std`, zero-dependency, safe fixed-width integer foundation:
+  - `Uint<const L: usize>` unsigned fixed-width integers over uniform
+    little-endian `[u64; L]` storage for every `L >= 2`.
+  - `Sint<const L: usize>` two's-complement signed fixed-width integers over
+    uniform little-endian `[u64; L]` storage for every `L >= 2`.
+  - Stateless `const fn` limb primitives in `limb` (`adc`, `sbb`, `mac`,
+    `widening_mul`, carry-chain array helpers, and slice schoolbook multiply).
+  - Single-pass checked division (`checked_div_rem`, truncating and floor
+    signed variants), verified narrowing exact division (`checked_div_exact`,
+    `checked_div_exact_narrow`), `isqrt`, `gcd`, widening multiply and
+    word-multiply with carry, checked primitive and width conversions,
+    little-endian byte conversions, IEEE-754 round-to-nearest-ties-to-even
+    `to_f64_lossy`, and allocation-free canonical decimal `Display`.
