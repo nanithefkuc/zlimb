@@ -32,7 +32,7 @@ criterion = { version = "0.8", default-features = false, features = ["cargo_benc
 crypto-bigint = { version = "0.7", default-features = false }
 ethnum = { version = "1", default-features = false }
 num-integer = { version = "0.1", default-features = false }
-proptest = { version = "1", default-features = true }
+proptest = { version = "1", default-features = false, features = ["std"] }
 ruint = { version = "1", default-features = false, features = ["std"] }
 
 [[bench]]
@@ -63,6 +63,8 @@ codegen-units = 1
 
 [profile.test]
 opt-level = 1
+lto = "off"
+debug = "line-tables-only"
 
 [profile.profiling]
 inherits = "release"

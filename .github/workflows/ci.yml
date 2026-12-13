@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
@@ -39,7 +43,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: extractions/setup-just@v2
       - uses: Swatinem/rust-cache@v2
-      - run: just validate features
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.148
+      - run: cargo nextest run --no-default-features
+      - run: cargo test --doc --no-default-features
+      - run: cargo nextest run --all-features
+      - run: cargo test --doc --all-features
 
   coverage:
     name: coverage >=95% (llvm-cov)
@@ -51,8 +61,14 @@ jobs:
           components: llvm-tools-preview
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-llvm-cov@0.9.0
+          tool: cargo-llvm-cov@0.9.0,cargo-nextest@0.9.148
       - uses: extractions/setup-just@v2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: coverage
+          workspaces: |
+            . -> target
+            . -> target/llvm-cov-target
       - run: just validate coverage-lcov
       - uses: actions/upload-artifact@v4
         if: always()
@@ -80,6 +96,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: rustup toolchain install 1.89 --profile minimal
       - uses: extractions/setup-just@v2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: msrv-1.89
       - run: just validate package
 
   cross-build:
@@ -93,4 +112,5 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
       - run: cargo build --target ${{ matrix.target }} --no-default-features
