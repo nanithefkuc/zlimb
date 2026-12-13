@@ -11,7 +11,14 @@ doctor:
 
 # Run the test suite.
 test *ARGS:
-    cargo test --all-features {{ARGS}}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ $# -eq 0 ]] && command -v cargo-nextest >/dev/null 2>&1; then
+        cargo nextest run --all-features
+        cargo test --doc --all-features
+    else
+        cargo test --all-features "$@"
+    fi
 
 # Run PR validation gate (`all`), or one check (lint, doc, deps, features, coverage, coverage-lcov, coverage-html, msrv, cross, package).
 validate CHECK="all":

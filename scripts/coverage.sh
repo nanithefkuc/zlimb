@@ -10,7 +10,10 @@ ignore_args() {
 
 cover_runs() {
     local run=(cargo llvm-cov --no-report)
-    cargo llvm-cov clean --workspace
+    if command -v cargo-nextest >/dev/null 2>&1; then
+        run=(cargo llvm-cov nextest --no-report --no-tests=warn)
+    fi
+    cargo llvm-cov clean --profraw-only
     "${run[@]}" --all-features
     "${run[@]}" --no-default-features
 }
@@ -22,8 +25,7 @@ case "${cmd}" in
     run)
         cover_runs
         mapfile -t ignore < <(ignore_args)
-        cargo llvm-cov report --summary-only "${ignore[@]}"
-        cargo llvm-cov report --fail-under-lines "${COV_MIN}" "${ignore[@]}"
+        cargo llvm-cov report --summary-only --fail-under-lines "${COV_MIN}" "${ignore[@]}"
         ;;
     lcov)
         cover_runs
