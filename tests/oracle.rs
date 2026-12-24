@@ -873,14 +873,126 @@ fn conversions_slices_and_limbs_module() {
     assert!(!Uint::<2>::MAX.bit(128));
     assert!(Uint::<2>::MAX.bit(127));
 
-    // widening_square.
-    let x = Uint::<3>::from_limbs([11, 22, 33]);
-    assert_eq!(x.widening_square(), x.widening_mul(x));
-
     // as_limbs / as_twos_complement_limbs.
+    let x = Uint::<3>::from_limbs([11, 22, 33]);
     assert_eq!(x.as_limbs(), &[11, 22, 33]);
     let sx = Sint::<3>::from_i64(-5);
     assert_eq!(sx.as_twos_complement_limbs()[0], (-5i64).cast_unsigned());
+}
+
+#[test]
+fn widening_square_and_isqrt_precision_doubling() {
+    // widening_square across even and odd widths (incl. L = 2, 3, 4, 5, 8, 16, 33).
+    let x = Uint::<3>::from_limbs([11, 22, 33]);
+    assert_eq!(x.widening_square(), x.widening_mul(x));
+    macro_rules! check_sq {
+        ($L:expr) => {{
+            let mut limbs = [0u64; $L];
+            for (i, w) in limbs.iter_mut().enumerate() {
+                *w = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(u64::try_from(i).unwrap() + 1)
+                    ^ 0xdead_beef;
+            }
+            let u = Uint::<$L>::from_limbs(limbs);
+            assert_eq!(u.widening_square(), u.widening_mul(u));
+            assert_eq!(
+                Uint::<$L>::MAX.widening_square(),
+                Uint::<$L>::MAX.widening_mul(Uint::<$L>::MAX)
+            );
+        }};
+    }
+    check_sq!(2);
+    check_sq!(3);
+    check_sq!(4);
+    check_sq!(5);
+    check_sq!(8);
+    check_sq!(9);
+    check_sq!(16);
+    check_sq!(33);
+
+    // Regression: isqrt on L = 4, 9, 16, 33 (covers full-width Newton and active >= 9 precision doubling).
+    for val in [
+        Uint::<4>::from_limbs([u64::MAX, u64::MAX, u64::MAX, u64::MAX]),
+        Uint::<4>::from_limbs([0, 0, u64::MAX, u64::MAX]),
+        Uint::<4>::from_limbs([1, 0, 0, 1u64 << 63]),
+        Uint::<4>::from_limbs([u64::MAX, u64::MAX, 0, 1u64 << 62]),
+    ] {
+        let s = val.isqrt();
+        let s_sq: Uint<8> = s.widening_mul_to(s);
+        let v_wide: Uint<8> = val.widen();
+        assert!(s_sq <= v_wide);
+        let s1 = s.widen::<8>().checked_add(Uint::<8>::ONE).unwrap();
+        assert!(v_wide < s1.checked_mul(s1).unwrap());
+    }
+    let mut hi_9 = [0u64; 9];
+    hi_9[8] = 1u64 << 63;
+    hi_9[0] = 3;
+    for val in [Uint::<9>::MAX, Uint::<9>::from_limbs(hi_9)] {
+        let s = val.isqrt();
+        assert!(s.widening_mul_to::<18>(s) <= val.widen());
+        let s1 = s.widen::<18>().checked_add(Uint::<18>::ONE).unwrap();
+        assert!(val.widen::<18>() < s1.checked_mul(s1).unwrap());
+    }
+    let mut hi_16 = [0u64; 16];
+    hi_16[15] = 1u64 << 62;
+    hi_16[0] = 7;
+    for val in [Uint::<16>::MAX, Uint::<16>::from_limbs(hi_16)] {
+        let s = val.isqrt();
+        assert!(s.widening_mul_to::<32>(s) <= val.widen());
+        let s1 = s.widen::<32>().checked_add(Uint::<32>::ONE).unwrap();
+        assert!(val.widen::<32>() < s1.checked_mul(s1).unwrap());
+    }
+    let mut hi_33 = [0u64; 33];
+    hi_33[32] = 1u64 << 61;
+    hi_33[0] = 9;
+    for val in [Uint::<33>::MAX, Uint::<33>::from_limbs(hi_33)] {
+        let s = val.isqrt();
+        assert!(s.widening_mul_to::<66>(s) <= val.widen());
+        let s1 = s.widen::<66>().checked_add(Uint::<66>::ONE).unwrap();
+        assert!(val.widen::<66>() < s1.checked_mul(s1).unwrap());
+    }
+}
+
+#[test]
+fn uint_sint_helper_edges() {
+    assert_eq!(Uint::<4>::from_u64(42).try_to_u64(), Some(42));
+    assert_eq!(Uint::<4>::from_limbs([0, 1, 0, 0]).try_to_u64(), None);
+    assert_eq!(Uint::<4>::from_u128(12345).try_to_u128(), Some(12345));
+    assert_eq!(Uint::<4>::from_limbs([0, 0, 1, 0]).try_to_u128(), None);
+    assert_eq!(Uint::<4>::from_u64(7).cast_signed(), Sint::<4>::from_i64(7));
+    assert!(Uint::<4>::ZERO.is_zero());
+    assert!(!Uint::<4>::ONE.is_zero());
+    assert!(Uint::<4>::ONE.is_one());
+    assert!(!Uint::<4>::from_u64(2).is_one());
+    assert!(!Uint::<4>::from_limbs([1, 0, 1, 0]).is_one());
+    assert!(Uint::<4>::from_u64(2).is_even());
+    assert!(!Uint::<4>::ONE.is_even());
+    assert!((Uint::<4>::from_u64(1u64 << 53).to_f64_lossy() - 9_007_199_254_740_992.0).abs() < 1.0);
+    assert!(Uint::<4>::from_limbs([5, 0, 2, 0]).to_f64_lossy() > 0.0);
+    assert_eq!(
+        Uint::<4>::from_limbs([0, 0, 1, 0]).checked_mul(Uint::<4>::from_limbs([0, 0, 1, 0])),
+        None
+    );
+    assert_eq!(Uint::<4>::MAX.checked_mul(Uint::<4>::from_u64(2)), None);
+    assert_eq!(Sint::<4>::from_i64(-99).try_to_i64(), Some(-99));
+    assert_eq!(Sint::<4>::MAX.try_to_i64(), None);
+    assert_eq!(Sint::<4>::from_i128(-12345).try_to_i128(), Some(-12345));
+    assert_eq!(Sint::<4>::MIN.try_to_i128(), None);
+    assert_eq!(Sint::<4>::MIN.checked_neg(), None);
+    assert_eq!(Sint::<4>::MIN.checked_abs(), None);
+    assert_eq!(Sint::<4>::MAX.checked_add(Sint::<4>::ONE), None);
+    assert_eq!(Sint::<4>::MIN.checked_sub(Sint::<4>::ONE), None);
+    assert_eq!(limb::div_rem_word([1u64, 2, 3, 4], 0), None);
+    assert_eq!(limb::div_rem_word([0u64; 4], 7), Some(([0u64; 4], 0)));
+    assert_eq!(
+        limb::div_rem_word([17u64, 0, 0, 0], 5),
+        Some(([3, 0, 0, 0], 2))
+    );
+    assert_eq!(
+        limb::div_rem_word([0u64, 1, 0, 0], 4),
+        Some(([1u64 << 62, 0, 0, 0], 0))
+    );
+    let (q, r) = limb::div_rem_word([u64::MAX, u64::MAX, 1, 0], 3).unwrap();
+    assert!(r < 3 && q[2] == 0);
 }
 
 #[cfg(feature = "internals")]

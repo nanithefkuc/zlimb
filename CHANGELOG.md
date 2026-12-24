@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases follow
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## [Unreleased]
 
 ### Added
 
@@ -21,3 +21,13 @@ All notable changes to this project are documented here. The format follows
     word-multiply with carry, checked primitive and width conversions,
     little-endian byte conversions, IEEE-754 round-to-nearest-ties-to-even
     `to_f64_lossy`, and allocation-free canonical decimal `Display`.
+
+### Changed
+
+- Optimized `Uint::widening_square` (symmetric triangular doubling),
+  `limb::div_rem_word` (active-limb fast paths), `checked_div_exact_narrow`
+  (single-pass verified Hensel lifting), `isqrt` (precision-doubling Newton
+  bootstrap for wide widths), and allocation-free decimal `Display` (2-by-1
+  reciprocal chunking with a 2-digit lookup table); refreshed `BENCHMARKS.md`.
+- Removed the in-tree GMP C comparison harness per ecosystem copyleft policy
+  (`U5`, `B4`).

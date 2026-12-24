@@ -4,7 +4,7 @@
 //!
 //! Uses deterministic `SplitMix64` batches of `BATCH = 64` inputs so each
 //! operation averages across realistic multi-limb bit distributions and can be
-//! cross-checked bit-for-bit against the standalone external GMP `mpn` harness.
+//! cross-checked bit-for-bit across all competitors.
 
 use core::fmt::{self, Write};
 use core::hint::black_box;
@@ -20,7 +20,7 @@ use zlimb::{Sint, Uint};
 const BATCH: usize = 64;
 const BATCH_U64: u64 = 64;
 
-/// Deterministic `SplitMix64` generator matching `external/bench-gmp/gmp_compare.c`.
+/// Deterministic `SplitMix64` generator for matched competitor input batches.
 struct SplitMix64(u64);
 
 impl SplitMix64 {
@@ -301,6 +301,79 @@ fn bench_unsigned_suite<const L: usize, const BITS: usize, const W: usize, const
                 let mut acc = 0u64;
                 for &(a, b) in &cb_in {
                     let (lo, hi) = black_box(a).widening_mul(&black_box(b));
+                    acc ^= lo.to_words()[0] ^ hi.to_words()[L - 1];
+                }
+                black_box(acc)
+            });
+        });
+        group.finish();
+    }
+
+    // 2b. widening_square (L -> 2L)
+    {
+        let mut rng = SplitMix64::new(0x2222_3333_4444_5555 ^ u64::try_from(L).unwrap());
+        let vals: Vec<[u64; L]> = (0..BATCH).map(|_| rng.limbs::<L>()).collect();
+        let z_in: Vec<_> = vals.iter().map(|&a| Uint::<L>::from_limbs(a)).collect();
+        let r_in: Vec<_> = vals
+            .iter()
+            .map(|&a| Ruint::<BITS, L>::from_limbs(a))
+            .collect();
+        let b_in: Vec<_> = vals.iter().map(|&a| BUint::<L>::from_digits(a)).collect();
+        let cb_in: Vec<_> = vals.iter().map(|&a| CbUint::<L>::from_words(a)).collect();
+
+        for i in 0..BATCH {
+            let (zlo, zhi) = z_in[i].widening_square();
+            let rw = r_in[i].widening_mul::<BITS, L, WBITS, W>(r_in[i]);
+            let (blo, bhi) = b_in[i].widening_mul(b_in[i]);
+            let (cblo, cbhi) = cb_in[i].widening_square();
+            assert_eq!(zlo.as_limbs(), &rw.as_limbs()[..L]);
+            assert_eq!(zhi.as_limbs(), &rw.as_limbs()[L..]);
+            assert_eq!(zlo.as_limbs(), blo.digits());
+            assert_eq!(zhi.as_limbs(), bhi.digits());
+            assert_eq!(zlo.to_limbs(), cblo.to_words());
+            assert_eq!(zhi.to_limbs(), cbhi.to_words());
+        }
+
+        let mut group = c.benchmark_group(format!("widening_square/{label}"));
+        group.throughput(Throughput::Elements(BATCH_U64));
+        group.bench_function(BenchmarkId::new("zlimb", label), |bencher| {
+            bencher.iter(|| {
+                let mut acc = 0u64;
+                for &a in &z_in {
+                    let (lo, hi) = black_box(a).widening_square();
+                    acc ^= lo.as_limbs()[0] ^ hi.as_limbs()[L - 1];
+                }
+                black_box(acc)
+            });
+        });
+        group.bench_function(BenchmarkId::new("ruint", label), |bencher| {
+            bencher.iter(|| {
+                let mut acc = 0u64;
+                for &a in &r_in {
+                    let a = black_box(a);
+                    let w = a.widening_mul::<BITS, L, WBITS, W>(a);
+                    let wl = w.as_limbs();
+                    acc ^= wl[0] ^ wl[W - 1];
+                }
+                black_box(acc)
+            });
+        });
+        group.bench_function(BenchmarkId::new("bnum", label), |bencher| {
+            bencher.iter(|| {
+                let mut acc = 0u64;
+                for &a in &b_in {
+                    let a = black_box(a);
+                    let (lo, hi) = a.widening_mul(a);
+                    acc ^= lo.digits()[0] ^ hi.digits()[L - 1];
+                }
+                black_box(acc)
+            });
+        });
+        group.bench_function(BenchmarkId::new("crypto-bigint", label), |bencher| {
+            bencher.iter(|| {
+                let mut acc = 0u64;
+                for &a in &cb_in {
+                    let (lo, hi) = black_box(a).widening_square();
                     acc ^= lo.to_words()[0] ^ hi.to_words()[L - 1];
                 }
                 black_box(acc)

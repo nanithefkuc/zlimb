@@ -47,6 +47,7 @@ const U16_EXACT: Uint<16> = match U16_BIG.checked_div_exact(U16_DIV) {
     None => panic!("(2^1020 - 1) / (2^510 + 1) must be exact"),
 };
 const U16_ROOT: Uint<16> = U16_BIG.isqrt();
+const U16_SQ: (Uint<16>, Uint<16>) = U16_DIV.widening_square();
 const U16_GCD: Uint<16> = U16_BIG.gcd(U16_DIV);
 const U16_F64: f64 = U16_BIG.to_f64_lossy();
 
@@ -93,6 +94,7 @@ fn const_eval_results_hold() {
     let expected_q = Uint::<16>::ONE.shl(510).wrapping_sub(Uint::ONE);
     assert_eq!(U16_EXACT, expected_q);
     assert_eq!(U16_ROOT, expected_q);
+    assert_eq!(U16_SQ, U16_DIV.widening_mul(U16_DIV));
     assert_eq!(U16_GCD, U16_DIV);
     assert!(U16_F64.is_finite());
 }

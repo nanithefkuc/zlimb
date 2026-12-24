@@ -6,8 +6,8 @@
 use core::cmp::Ordering;
 
 use crate::limb::{
-    active_limbs, adc, cmp_limbs, div_rem_word, high_u64, inv_mod_2_64, low_u64, mac,
-    sub_with_borrow, widen_u64,
+    active_limbs, adc, cmp_limbs, div_rem_word, high_u64, inv_mod_2_64, low_u64, sub_with_borrow,
+    widen_u64,
 };
 
 /// Counts trailing zero bits in a little-endian `L`-limb array (`64 * L` if
@@ -307,8 +307,7 @@ pub(crate) const fn div_rem_knuth<const L: usize>(
     Some((quot, rem))
 }
 
-/// Verified narrowing exact division using 2-adic / Hensel lifting followed by
-/// an exact multiply-back check.
+/// Single-pass verified narrowing exact division using 2-adic / Hensel lifting.
 ///
 /// Requires `N <= L` (checked at compile time). Returns `Some(q)` iff
 /// `divisor != 0`, `divisor` divides `dividend` exactly, and the quotient fits
@@ -336,27 +335,32 @@ pub(crate) const fn div_exact_hensel_narrow<const L: usize, const N: usize>(
     }
     let shifted_n = shr_limbs(dividend, tz);
     let shifted_d = shr_limbs(divisor, tz);
+    let n_active = active_limbs(&shifted_n);
     let d_active = active_limbs(&shifted_d);
+    if n_active < d_active {
+        return None;
+    }
     let d0_inv = inv_mod_2_64(shifted_d[0]);
 
-    // Hensel-lift N limbs of the unique solution to quot * shifted_d ≡ shifted_n (mod 2^(64*N)).
-    let mut rem = [0u64; N];
-    let mut init_idx = 0;
-    while init_idx < N {
-        rem[init_idx] = shifted_n[init_idx];
-        init_idx += 1;
-    }
+    // Single-pass Hensel lift over the full L-limb residual:
+    // At step i < N, subtract qi * shifted_d from rem[i..L] directly.
+    // Exactness in Z holds iff no step borrows past limb L-1 AND rem[N..L] == 0.
+    let mut rem = shifted_n;
     let mut quot = [0u64; N];
     let mut i = 0;
     while i < N {
         let qi = rem[i].wrapping_mul(d0_inv);
         quot[i] = qi;
         if qi != 0 {
-            let max_j = if d_active < N - i { d_active } else { N - i };
+            if i + d_active > L {
+                // Any nonzero product term past limb L-1 proves exactness is impossible.
+                return None;
+            }
+            let qi_wide = widen_u64(qi);
             let mut borrow: u128 = 0;
             let mut j = 0;
-            while j < max_j {
-                let prod = widen_u64(qi) * widen_u64(shifted_d[j]) + borrow;
+            while j < d_active {
+                let prod = qi_wide * widen_u64(shifted_d[j]) + borrow;
                 let prod_lo = low_u64(prod);
                 let prod_hi = prod >> 64;
                 let (diff, borrowed) = rem[i + j].overflowing_sub(prod_lo);
@@ -364,9 +368,12 @@ pub(crate) const fn div_exact_hensel_narrow<const L: usize, const N: usize>(
                 borrow = prod_hi + if borrowed { 1 } else { 0 };
                 j += 1;
             }
-            let mut idx = i + max_j;
+            let mut idx = i + d_active;
             let mut carry_b = low_u64(borrow);
-            while idx < N && carry_b != 0 {
+            while carry_b != 0 {
+                if idx >= L {
+                    return None;
+                }
                 let (diff, borrowed) = rem[idx].overflowing_sub(carry_b);
                 rem[idx] = diff;
                 carry_b = if borrowed { 1 } else { 0 };
@@ -376,45 +383,9 @@ pub(crate) const fn div_exact_hensel_narrow<const L: usize, const N: usize>(
         i += 1;
     }
 
-    // Multiply-back verification: confirm quot * shifted_d == shifted_n in Z with no overflow past L limbs.
-    let q_active = active_limbs(&quot);
-    let mut prod = [0u64; L];
-    let mut pi = 0;
-    while pi < q_active {
-        let qi = quot[pi];
-        if qi != 0 {
-            let mut carry = 0u64;
-            let mut pj = 0;
-            while pj < d_active {
-                let idx = pi + pj;
-                if idx >= L {
-                    if shifted_d[pj] != 0 || carry != 0 {
-                        return None;
-                    }
-                } else {
-                    let (sum, next_carry) = mac(prod[idx], qi, shifted_d[pj], carry);
-                    prod[idx] = sum;
-                    carry = next_carry;
-                }
-                pj += 1;
-            }
-            let mut idx = pi + d_active;
-            while carry != 0 {
-                if idx >= L {
-                    return None;
-                }
-                let (sum, next_carry) = adc(prod[idx], carry, false);
-                prod[idx] = sum;
-                carry = if next_carry { 1 } else { 0 };
-                idx += 1;
-            }
-        }
-        pi += 1;
-    }
-
-    let mut ck = 0;
+    let mut ck = N;
     while ck < L {
-        if prod[ck] != shifted_n[ck] {
+        if rem[ck] != 0 {
             return None;
         }
         ck += 1;
@@ -456,34 +427,14 @@ pub(crate) const fn div_exact_knuth_narrow<const L: usize, const N: usize>(
     Some(out)
 }
 
-/// Integer square root `floor(sqrt(value))` via 63-bit top-limb seeded
-/// Newton–Heron iteration (with direct `u128::isqrt` fast path for values
-/// fitting in 128 bits).
+/// Extracts a `u128` starting at bit offset `rshift_bits` from `value`.
+#[inline]
 #[allow(clippy::as_conversions, clippy::cast_possible_truncation)]
-pub(crate) const fn isqrt_limbs<const L: usize>(value: [u64; L]) -> [u64; L] {
-    let active = active_limbs(&value);
-    if active == 0 {
-        return [0u64; L];
-    }
-    if active <= 2 {
-        let wide = widen_u64(value[0]) | (widen_u64(value[1]) << 64);
-        let mut out = [0u64; L];
-        out[0] = low_u64(wide.isqrt());
-        return out;
-    }
-
-    // `active >= 3` implies `bits >= 129`, so `s = (bits - 1) / 2 >= 64` and
-    // `half_shift = s - 62 >= 2`. Shifting `value` right by `2 * half_shift`
-    // extracts the top 125 or 126 bits into `u128`, giving a ~62-bit accurate
-    // upper-bound seed `x0 = (isqrt(top) + 1) << half_shift > sqrt(value)`.
-    let bits = (active as u32) * 64 - value[active - 1].leading_zeros();
-    let half_shift = (bits - 1) / 2 - 62;
-    let rshift_bits = 2 * half_shift;
+const fn extract_u128<const L: usize>(value: &[u64; L], rshift_bits: u32) -> u128 {
     let limb_idx = (rshift_bits / 64) as usize;
     let bit_off = rshift_bits % 64;
-
     let (top_lo, top_hi) = if bit_off == 0 {
-        let lo = value[limb_idx];
+        let lo = if limb_idx < L { value[limb_idx] } else { 0 };
         let hi = if limb_idx + 1 < L {
             value[limb_idx + 1]
         } else {
@@ -492,7 +443,7 @@ pub(crate) const fn isqrt_limbs<const L: usize>(value: [u64; L]) -> [u64; L] {
         (lo, hi)
     } else {
         let inv = 64 - bit_off;
-        let w0 = value[limb_idx];
+        let w0 = if limb_idx < L { value[limb_idx] } else { 0 };
         let w1 = if limb_idx + 1 < L {
             value[limb_idx + 1]
         } else {
@@ -505,13 +456,236 @@ pub(crate) const fn isqrt_limbs<const L: usize>(value: [u64; L]) -> [u64; L] {
         };
         ((w0 >> bit_off) | (w1 << inv), (w1 >> bit_off) | (w2 << inv))
     };
+    widen_u64(top_lo) | (widen_u64(top_hi) << 64)
+}
 
-    let top_u128 = widen_u64(top_lo) | (widen_u64(top_hi) << 64);
+/// Computes `floor(a[0..n_len] / d[0..d_len])` into `quot` using normalized
+/// Knuth Algorithm D restricted to the active slices (no full `L`-limb scans).
+#[allow(clippy::too_many_lines)]
+const fn div_rem_active_prefix<const L: usize>(
+    dividend: &[u64; L],
+    n_len: usize,
+    divisor: &[u64; L],
+    d_len: usize,
+) -> [u64; L] {
+    if n_len < d_len {
+        return [0u64; L];
+    }
+    if d_len == 1 {
+        let d_wide = widen_u64(divisor[0]);
+        let mut q = [0u64; L];
+        let mut rem: u128 = 0;
+        let mut i = n_len;
+        while i > 0 {
+            i -= 1;
+            let cur = (rem << 64) | widen_u64(dividend[i]);
+            q[i] = low_u64(cur / d_wide);
+            rem = cur % d_wide;
+        }
+        return q;
+    }
+    let shift = divisor[d_len - 1].leading_zeros();
+    let mut norm_d = [0u64; L];
+    let mut u_lo = [0u64; L];
+    let mut u_hi = 0u64;
+    if shift == 0 {
+        let mut idx = 0;
+        while idx < d_len {
+            norm_d[idx] = divisor[idx];
+            idx += 1;
+        }
+        let mut idx = 0;
+        while idx < n_len {
+            u_lo[idx] = dividend[idx];
+            idx += 1;
+        }
+    } else {
+        let rshift = 64 - shift;
+        let mut idx = 0;
+        while idx < d_len {
+            let lo_part = if idx > 0 {
+                divisor[idx - 1] >> rshift
+            } else {
+                0
+            };
+            norm_d[idx] = (divisor[idx] << shift) | lo_part;
+            idx += 1;
+        }
+        let mut idx = 0;
+        while idx < n_len {
+            let lo_part = if idx > 0 {
+                dividend[idx - 1] >> rshift
+            } else {
+                0
+            };
+            u_lo[idx] = (dividend[idx] << shift) | lo_part;
+            idx += 1;
+        }
+        let top_carry = dividend[n_len - 1] >> rshift;
+        if n_len < L {
+            u_lo[n_len] = top_carry;
+        } else {
+            u_hi = top_carry;
+        }
+    }
+    let v1 = norm_d[d_len - 1];
+    let v0 = norm_d[d_len - 2];
+    let v1_wide = widen_u64(v1);
+    let v0_wide = widen_u64(v0);
+    let mut quot = [0u64; L];
+    let mut j = n_len - d_len + 1;
+    while j > 0 {
+        j -= 1;
+        let u2 = get_u(&u_lo, u_hi, j + d_len);
+        let u1 = get_u(&u_lo, u_hi, j + d_len - 1);
+        let u0 = get_u(&u_lo, u_hi, j + d_len - 2);
+        let (mut qhat, mut rhat) = if u2 >= v1 {
+            (widen_u64(u64::MAX), widen_u64(u1) + v1_wide)
+        } else {
+            let num = (widen_u64(u2) << 64) | widen_u64(u1);
+            (num / v1_wide, num % v1_wide)
+        };
+        while rhat < (1u128 << 64) && qhat * v0_wide > ((rhat << 64) | widen_u64(u0)) {
+            qhat -= 1;
+            rhat += v1_wide;
+        }
+        let mut qhat_u64 = low_u64(qhat);
+        let mut borrow: u128 = 0;
+        let mut idx = 0;
+        while idx < d_len {
+            let prod = widen_u64(qhat_u64) * widen_u64(norm_d[idx]) + borrow;
+            let prod_lo = low_u64(prod);
+            let prod_hi = prod >> 64;
+            let (diff, borrowed) = u_lo[j + idx].overflowing_sub(prod_lo);
+            u_lo[j + idx] = diff;
+            borrow = prod_hi + if borrowed { 1 } else { 0 };
+            idx += 1;
+        }
+        let top = get_u(&u_lo, u_hi, j + d_len);
+        let (diff, underflow) = top.overflowing_sub(low_u64(borrow));
+        set_u(&mut u_lo, &mut u_hi, j + d_len, diff);
+        if underflow {
+            qhat_u64 -= 1;
+            let mut carry = false;
+            let mut add_idx = 0;
+            while add_idx < d_len {
+                let (sum, next_carry) = adc(u_lo[j + add_idx], norm_d[add_idx], carry);
+                u_lo[j + add_idx] = sum;
+                carry = next_carry;
+                add_idx += 1;
+            }
+            let top_after = get_u(&u_lo, u_hi, j + d_len);
+            set_u(
+                &mut u_lo,
+                &mut u_hi,
+                j + d_len,
+                top_after.wrapping_add(if carry { 1 } else { 0 }),
+            );
+        }
+        quot[j] = qhat_u64;
+    }
+    quot
+}
+
+/// Integer square root `floor(sqrt(value))` via 63-bit top-limb seeded
+/// Newton–Heron iteration. Uses precision-doubling over shifted top slices for
+/// wide values (`active >= 9`) and direct full-width Newton–Heron with
+/// `div_rem_knuth` for narrower values (`3 <= active <= 8`).
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::too_many_lines
+)]
+pub(crate) const fn isqrt_limbs<const L: usize>(value: [u64; L]) -> [u64; L] {
+    let active = active_limbs(&value);
+    if active == 0 {
+        return [0u64; L];
+    }
+    if active <= 2 {
+        let wide = widen_u64(value[0]) | (widen_u64(value[1]) << 64);
+        let mut out = [0u64; L];
+        out[0] = low_u64(wide.isqrt());
+        return out;
+    }
+
+    let bits = (active as u32) * 64 - value[active - 1].leading_zeros();
+    let half_shift = (bits - 1) / 2 - 62;
+    let rshift_bits = 2 * half_shift;
+    let top_u128 = extract_u128(&value, rshift_bits);
     let seed_word = low_u64(top_u128.isqrt()) + 1;
+
+    if active >= 9 {
+        // Stage 1: Precision-doubling steps over shifted top slices.
+        // Current estimate `est_hi` approximates `floor(sqrt(value >> (2 * rem_shift)))`
+        // to at least `prec_bits` bits, and `est_hi >= true_root`.
+        let mut rem_shift = half_shift;
+        let mut prec_bits = 62u32;
+        let mut est_hi = [0u64; L];
+        est_hi[0] = seed_word;
+
+        while rem_shift > 0 {
+            let step_shift = if prec_bits < rem_shift {
+                prec_bits
+            } else {
+                rem_shift
+            };
+            let next_rem = rem_shift - step_shift;
+            est_hi = shl_limbs(est_hi, step_shift);
+            let sub = shr_limbs(value, 2 * next_rem);
+            let sub_len = active_limbs(&sub);
+            let est_len = active_limbs(&est_hi);
+            let quot = div_rem_active_prefix(&sub, sub_len, &est_hi, est_len);
+            let mut sum = [0u64; L];
+            let mut carry = false;
+            let max_len = if est_len > sub_len { est_len } else { sub_len };
+            let mut idx = 0;
+            while idx < max_len {
+                let (ws, nc) = adc(est_hi[idx], quot[idx], carry);
+                sum[idx] = ws;
+                carry = nc;
+                idx += 1;
+            }
+            let mut next = shr_limbs(sum, 1);
+            if carry && max_len > 0 {
+                next[max_len - 1] |= 1u64 << 63;
+            }
+            if next_rem > 0 {
+                let (g, _) = add_with_carry_one(next);
+                est_hi = g;
+            } else {
+                est_hi = next;
+            }
+            rem_shift = next_rem;
+            prec_bits = prec_bits.saturating_mul(2);
+        }
+
+        // Final exact convergence loop at full precision (typically 0 or 1 iteration).
+        loop {
+            let est_len = active_limbs(&est_hi);
+            let quot = div_rem_active_prefix(&value, active, &est_hi, est_len);
+            let mut sum = [0u64; L];
+            let mut carry = false;
+            let mut idx = 0;
+            while idx < L {
+                let (word_sum, next_carry) = adc(est_hi[idx], quot[idx], carry);
+                sum[idx] = word_sum;
+                carry = next_carry;
+                idx += 1;
+            }
+            let mut next = shr_limbs(sum, 1);
+            if carry {
+                next[L - 1] |= 1u64 << 63;
+            }
+            if !matches!(cmp_limbs(&next, &est_hi), Ordering::Less) {
+                return est_hi;
+            }
+            est_hi = next;
+        }
+    }
+
     let mut est = [0u64; L];
     est[0] = seed_word;
     est = shl_limbs(est, half_shift);
-
     loop {
         let Some((quot, _)) = div_rem_knuth(value, est) else {
             unreachable!();
@@ -534,6 +708,19 @@ pub(crate) const fn isqrt_limbs<const L: usize>(value: [u64; L]) -> [u64; L] {
         }
         est = next;
     }
+}
+
+#[inline]
+const fn add_with_carry_one<const L: usize>(mut a: [u64; L]) -> ([u64; L], bool) {
+    let mut carry = true;
+    let mut i = 0;
+    while carry && i < L {
+        let (s, c) = a[i].overflowing_add(1);
+        a[i] = s;
+        carry = c;
+        i += 1;
+    }
+    (a, carry)
 }
 
 /// Fast `u64` Stein binary GCD.
@@ -751,4 +938,89 @@ pub(crate) const fn gcd_euclid_limbs<const L: usize>(mut a: [u64; L], mut b: [u6
         b = r;
     }
     a
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pad16(s: &[u64]) -> [u64; 16] {
+        let mut out = [0u64; 16];
+        out[..s.len()].copy_from_slice(s);
+        out
+    }
+
+    #[test]
+    fn div_rem_active_prefix_and_extract_edges() {
+        assert_eq!(
+            div_rem_active_prefix(&pad16(&[5]), 1, &pad16(&[1, 2]), 2),
+            [0u64; 16]
+        );
+        let (a1, d1) = (pad16(&[u64::MAX, 3]), pad16(&[5]));
+        assert_eq!(
+            div_rem_active_prefix(&a1, 2, &d1, 1),
+            div_rem_knuth(a1, d1).unwrap().0
+        );
+        let (a, d_norm) = (
+            pad16(&[0x1111, 0x2222, 0x3333, 0x4444]),
+            pad16(&[0x5555, 1u64 << 63]),
+        );
+        assert_eq!(
+            div_rem_active_prefix(&a, 4, &d_norm, 2),
+            div_rem_knuth(a, d_norm).unwrap().0
+        );
+        let (u_ex, v_ex) = (
+            pad16(&[0, 0, 0, (1u64 << 63) - 1]),
+            pad16(&[u64::MAX, 0, 1u64 << 63]),
+        );
+        assert_eq!(
+            div_rem_active_prefix(&u_ex, 4, &v_ex, 3),
+            div_rem_knuth(u_ex, v_ex).unwrap().0
+        );
+        let (u_sh, v_sh) = (shr_limbs(u_ex, 7), shr_limbs(v_ex, 7));
+        assert_eq!(
+            div_rem_active_prefix(&u_sh, 4, &v_sh, 3),
+            div_rem_knuth(u_sh, v_sh).unwrap().0
+        );
+        assert_eq!(isqrt_limbs([0u64; 16]), [0u64; 16]);
+        let (a_full, d_half) = ([u64::MAX; 16], pad16(&[u64::MAX, 1u64 << 63]));
+        assert_eq!(
+            div_rem_active_prefix(&a_full, 16, &d_half, 2),
+            div_rem_knuth(a_full, d_half).unwrap().0
+        );
+        let d_sh = pad16(&[u64::MAX, 0x3fff_ffff_ffff_ffff]);
+        assert_eq!(
+            div_rem_active_prefix(&a_full, 16, &d_sh, 2),
+            div_rem_knuth(a_full, d_sh).unwrap().0
+        );
+        let v = [1u64, 2, 3, 4];
+        assert_eq!(extract_u128(&v, 0), 1u128 | (2u128 << 64));
+        assert_eq!(extract_u128(&v, 192), 4u128);
+        assert_eq!(extract_u128(&v, 256), 0u128);
+        assert_eq!(extract_u128(&v, 130), 4u128 << 62);
+        assert_eq!(extract_u128(&v, 194), 4u128 >> 2);
+        assert_eq!(extract_u128(&v, 260), 0u128);
+    }
+
+    #[test]
+    fn hensel_narrow_and_isqrt_wide_edges() {
+        assert!(div_exact_hensel_narrow::<4, 2>([3, 0, 0, 0], [5, 7, 0, 0]).is_none());
+        assert!(div_exact_hensel_narrow::<4, 2>([1, 2, 3, 4], [1, 1, 1, 1]).is_none());
+        assert!(div_exact_hensel_narrow::<4, 2>([u64::MAX, 0, 0, 1], [3, 0, 1, 0]).is_none());
+        let (d, q, mut n) = ([5u64, 3, 0, 0], [7u64, 11], [0u64; 4]);
+        crate::limb::schoolbook_mul_into(&d[..2], &q, &mut n);
+        assert_eq!(div_exact_hensel_narrow::<4, 2>(n, d), Some(q));
+        let mut val16 = [0u64; 16];
+        val16[15] = 0x4000_0000_0000_0000;
+        val16[14] = u64::MAX;
+        val16[0] = 1;
+        let (root16, mut sq) = (isqrt_limbs(val16), [0u64; 32]);
+        crate::limb::schoolbook_mul_into(&root16, &root16, &mut sq);
+        assert_eq!(sq[16..], [0u64; 16]);
+        let mut val16_b = [u64::MAX; 16];
+        val16_b[15] = 1;
+        let (root16_b, mut sq_b) = (isqrt_limbs(val16_b), [0u64; 32]);
+        crate::limb::schoolbook_mul_into(&root16_b, &root16_b, &mut sq_b);
+        assert_eq!(sq_b[16..], [0u64; 16]);
+    }
 }

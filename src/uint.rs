@@ -11,7 +11,7 @@ use crate::div::{
 use crate::fmt::{fmt_uint_dec, fmt_uint_hex};
 use crate::limb::{
     add_with_carry, cmp_limbs, div_rem_word, high_u64, low_u64, mul_word_with_carry,
-    sub_with_borrow, widen_u64, widening_mul_limbs,
+    sub_with_borrow, widen_u64, widening_mul_limbs, widening_square_limbs,
 };
 
 /// Fixed-width unsigned integer stored as `L` little-endian `u64` limbs.
@@ -728,7 +728,8 @@ impl<const L: usize> Uint<L> {
     #[inline]
     #[must_use]
     pub const fn widening_square(self) -> (Self, Self) {
-        self.widening_mul(self)
+        let (lo, hi) = widening_square_limbs(self.0);
+        (Self(lo), Self(hi))
     }
 
     /// Checked multiplication. Returns `None` on overflow.
