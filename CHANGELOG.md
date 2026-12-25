@@ -31,3 +31,7 @@ All notable changes to this project are documented here. The format follows
   reciprocal chunking with a 2-digit lookup table); refreshed `BENCHMARKS.md`.
 - Removed the in-tree GMP C comparison harness per ecosystem copyleft policy
   (`U5`, `B4`).
+- Refined `Uint::widening_square` into provably in-bounds, branchless phases
+  (eliminating bounds checks and carry-compare chains), narrowed exact/word
+  division helpers, and improved wide `isqrt` convergence.
+  [#3](https://github.com/nanithefkuc/zlimb/issues/3).

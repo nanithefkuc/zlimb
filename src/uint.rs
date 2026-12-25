@@ -5,12 +5,13 @@ use core::fmt::{self, Debug, Display, Formatter, LowerHex, UpperHex};
 
 use crate::Sint;
 use crate::div::{
-    div_exact_hensel_narrow, div_rem_knuth, gcd_lehmer_limbs, isqrt_limbs, leading_zeros_limbs,
+    div_exact_hensel_narrow, div_rem_limbs, gcd_lehmer_limbs, isqrt_limbs, leading_zeros_limbs,
     shl_limbs, shr_limbs, trailing_zeros_limbs,
 };
 use crate::fmt::{fmt_uint_dec, fmt_uint_hex};
 use crate::limb::{
-    add_with_carry, cmp_limbs, div_rem_word, high_u64, low_u64, mul_word_with_carry,
+    KARATSUBA_MUL_THRESHOLD, KARATSUBA_SQ_THRESHOLD, add_with_carry, cmp_limbs, div_rem_word,
+    high_u64, karatsuba_mul_limbs, karatsuba_square_limbs, low_u64, mul_word_with_carry,
     sub_with_borrow, widen_u64, widening_mul_limbs, widening_square_limbs,
 };
 
@@ -708,7 +709,11 @@ impl<const L: usize> Uint<L> {
     /// `self * rhs == lo + hi * 2^(64*L)`.
     #[must_use]
     pub const fn widening_mul(self, rhs: Self) -> (Self, Self) {
-        let (lo, hi) = widening_mul_limbs(self.0, rhs.0);
+        let (lo, hi) = if L >= KARATSUBA_MUL_THRESHOLD {
+            karatsuba_mul_limbs(self.0, rhs.0)
+        } else {
+            widening_mul_limbs(self.0, rhs.0)
+        };
         (Self(lo), Self(hi))
     }
 
@@ -728,7 +733,11 @@ impl<const L: usize> Uint<L> {
     #[inline]
     #[must_use]
     pub const fn widening_square(self) -> (Self, Self) {
-        let (lo, hi) = widening_square_limbs(self.0);
+        let (lo, hi) = if L >= KARATSUBA_SQ_THRESHOLD {
+            karatsuba_square_limbs(self.0)
+        } else {
+            widening_square_limbs(self.0)
+        };
         (Self(lo), Self(hi))
     }
 
@@ -765,7 +774,7 @@ impl<const L: usize> Uint<L> {
     /// `None` if `rhs == 0`.
     #[must_use]
     pub const fn checked_div_rem(self, rhs: Self) -> Option<(Self, Self)> {
-        match div_rem_knuth(self.0, rhs.0) {
+        match div_rem_limbs(self.0, rhs.0) {
             Some((q, r)) => Some((Self(q), Self(r))),
             None => None,
         }

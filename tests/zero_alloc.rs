@@ -2,7 +2,8 @@
 //!
 //! Verifies that arithmetic, division, `isqrt`, `gcd`, and canonical decimal /
 //! hexadecimal `Display` formatting perform zero heap allocations across widths
-//! including `L = 33` (which exercises the recursive decimal-chunk formatter).
+//! including `L = 32, 33, 64` (exercising Karatsuba, Burnikel–Ziegler,
+//! Zimmermann `SqrtRem`, and the recursive decimal-chunk formatter).
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::fmt::{self, Write};
@@ -97,6 +98,25 @@ fn arithmetic_and_display_do_not_allocate() {
     let wide = Uint::<33>::MAX;
     let swide = Sint::<33>::MIN;
 
+    let a32 = Uint::<32>::from_limbs([0x9e37_79b9_7f4a_7c15; 32]);
+    let b32 = Uint::<32>::from_limbs({
+        let mut l = [0u64; 32];
+        l[0] = 7;
+        l[15] = 1u64 << 62;
+        l
+    });
+    let a33 = Uint::<33>::MAX;
+    let b33 = Uint::<33>::ONE.shl(1025).bitor(Uint::<33>::from_u64(19));
+    let a64 = Uint::<64>::from_limbs([0xfeed_face_cafe_babe; 64]);
+    let b64 = Uint::<64>::from_limbs({
+        let mut l = [0u64; 64];
+        l[0] = 13;
+        l[31] = 1u64 << 61;
+        l
+    });
+    let sa64 = Sint::<64>::MIN;
+    let sdiv64 = Sint::<64>::from_i128(-999_999_937_000_000_001);
+
     assert_zero_alloc(|| {
         let _ = a.checked_add(b);
         let _ = a.checked_sub(b);
@@ -110,6 +130,21 @@ fn arithmetic_and_display_do_not_allocate() {
         let _ = sa.widening_mul::<8>(sb);
         let _ = sa.widening_mul_i64(-77);
         let _ = sa.unsigned_gcd(sb);
+
+        let _ = a32.widening_mul(b32);
+        let _ = a32.widening_square();
+        let _ = a32.checked_div_rem(b32);
+        let _ = a32.isqrt();
+        let _ = a33.widening_mul(b33);
+        let _ = a33.widening_square();
+        let _ = a33.checked_div_rem(b33);
+        let _ = a33.isqrt();
+        let _ = a64.widening_mul(b64);
+        let _ = a64.widening_square();
+        let _ = a64.checked_div_rem(b64);
+        let _ = a64.checked_div_exact(b64);
+        let _ = a64.isqrt();
+        let _ = sa64.checked_div_rem_trunc(sdiv64);
 
         stack.len = 0;
         write!(&mut stack, "{a}").unwrap();

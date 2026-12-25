@@ -473,6 +473,143 @@ macro_rules! oracle_uint_tests {
 oracle_uint_tests!(oracle_l3, 3, 6);
 oracle_uint_tests!(oracle_l4, 4, 8);
 oracle_uint_tests!(oracle_l5, 5, 10);
+oracle_uint_tests!(oracle_l8, 8, 16);
+oracle_uint_tests!(oracle_l9, 9, 18);
+
+fn arb_wide_limbs<const L: usize>() -> impl Strategy<Value = [u64; L]> {
+    let limb_strat = prop_oneof![
+        Just(0u64),
+        Just(1u64),
+        Just(2u64),
+        Just(u64::MAX),
+        Just(u64::MAX - 1),
+        Just(1u64 << 63),
+        Just((1u64 << 63) - 1),
+        any::<u64>(),
+    ];
+    prop_oneof![
+        prop::collection::vec(any::<u64>(), L),
+        prop::collection::vec(limb_strat, L),
+    ]
+    .prop_map(|v| {
+        let mut out = [0u64; L];
+        out.copy_from_slice(&v);
+        out
+    })
+}
+
+// Wide algebraic identity & cross-tier differential tests at L = 16, 17, 32, 33, 64.
+macro_rules! oracle_wide_uint_tests {
+    ($mod_name:ident, $L:expr, $W:expr) => {
+        mod $mod_name {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(32))]
+
+                #[test]
+                fn wide_mul_sq_div_isqrt_sint(
+                    al in arb_wide_limbs::<$L>(),
+                    bl in arb_wide_limbs::<$L>(),
+                    d_pick in 0u8..5u8,
+                ) {
+                    let a = Uint::<$L>::from_limbs(al);
+                    let mut b_limbs = bl;
+                    // Exercise 1-limb, 2-limb, half-width (BZ), ~2/3-width (q_len < d_len), and full-width divisors.
+                    match d_pick {
+                        0 => {
+                            for w in b_limbs.iter_mut().skip(1) {
+                                *w = 0;
+                            }
+                        }
+                        1 => {
+                            for w in b_limbs.iter_mut().skip(2) {
+                                *w = 0;
+                            }
+                        }
+                        2 => {
+                            let h = $L / 2;
+                            for w in b_limbs.iter_mut().skip(h) {
+                                *w = 0;
+                            }
+                        }
+                        3 => {
+                            let cut = ($L * 2) / 3;
+                            for w in b_limbs.iter_mut().skip(cut) {
+                                *w = 0;
+                            }
+                        }
+                        _ => {}
+                    }
+                    let b = Uint::<$L>::from_limbs(b_limbs);
+
+                    // Widening mul & square match limb schoolbook exactly.
+                    let (mlo, mhi) = a.widening_mul(b);
+                    let (slo, shi) = limb::widening_mul_limbs(al, b_limbs);
+                    prop_assert_eq!((mlo.to_limbs(), mhi.to_limbs()), (slo, shi));
+                    let (qlo, qhi) = a.widening_square();
+                    let (qslo, qshi) = limb::widening_mul_limbs(al, al);
+                    prop_assert_eq!((qlo.to_limbs(), qhi.to_limbs()), (qslo, qshi));
+
+                    // Division identity q * b + r == a && r < b.
+                    if b.is_zero() {
+                        prop_assert!(a.checked_div_rem(b).is_none());
+                    } else {
+                        let (q, r) = a.checked_div_rem(b).unwrap();
+                        prop_assert!(r < b);
+                        let qb: Uint<$W> = q.widening_mul_to(b);
+                        prop_assert_eq!(qb.checked_add(r.widen()), Some(a.widen()));
+                        #[cfg(feature = "internals")]
+                        prop_assert_eq!(zlimb::internals::div_rem_sbpi1(a, b), Some((q, r)));
+                    }
+
+                    // Narrowing exact division on (a_lo * b_lo) / b_lo.
+                    let mut d_n_limbs = [0u64; $L];
+                    let half = $L / 2;
+                    d_n_limbs[..half].copy_from_slice(&b_limbs[..half]);
+                    if d_n_limbs.iter().any(|&w| w != 0) {
+                        let mut q_n_limbs = [0u64; $L];
+                        q_n_limbs[..half].copy_from_slice(&al[..half]);
+                        let q_n = Uint::<$L>::from_limbs(q_n_limbs);
+                        let d_n = Uint::<$L>::from_limbs(d_n_limbs);
+                        let prod_n = q_n.checked_mul(d_n).unwrap();
+                        prop_assert_eq!(prod_n.checked_div_exact(d_n), Some(q_n));
+                    }
+
+                    // isqrt identity: s^2 <= a < (s + 1)^2.
+                    let s = a.isqrt();
+                    let s_sq: Uint<$W> = s.widening_mul_to(s);
+                    let a_w: Uint<$W> = a.widen();
+                    prop_assert!(s_sq <= a_w);
+                    let s1 = s.widen::<$W>().checked_add(Uint::<$W>::ONE).unwrap();
+                    prop_assert!(a_w < s1.checked_mul(s1).unwrap());
+
+                    // Signed truncating division identity (all sign combos + MIN/0).
+                    let sa = Sint::<$L>::from_twos_complement_limbs(al);
+                    let sb = Sint::<$L>::from_twos_complement_limbs(b_limbs);
+                    if let Some((qt, rt)) = sa.checked_div_rem_trunc(sb) {
+                        let qb: Sint<$W> = qt.widening_mul(sb);
+                        prop_assert_eq!(qb.checked_add(rt.widen()), Some(sa.widen()));
+                        prop_assert!(rt.unsigned_abs() < sb.unsigned_abs());
+                        if !rt.is_zero() {
+                            prop_assert_eq!(rt.is_negative(), sa.is_negative());
+                        }
+                    } else {
+                        prop_assert!(
+                            sb.is_zero() || (sa == Sint::<$L>::MIN && sb == Sint::<$L>::NEG_ONE)
+                        );
+                    }
+                }
+            }
+        }
+    };
+}
+
+oracle_wide_uint_tests!(oracle_l16, 16, 32);
+oracle_wide_uint_tests!(oracle_l17, 17, 34);
+oracle_wide_uint_tests!(oracle_l32, 32, 64);
+oracle_wide_uint_tests!(oracle_l33, 33, 66);
+oracle_wide_uint_tests!(oracle_l64, 64, 128);
 
 // Signed multi-limb algebraic identities at L = 3, 4, 5
 macro_rules! oracle_sint_tests {
@@ -907,7 +1044,54 @@ fn widening_square_and_isqrt_precision_doubling() {
     check_sq!(8);
     check_sq!(9);
     check_sq!(16);
+    check_sq!(17);
+    check_sq!(32);
     check_sq!(33);
+    check_sq!(64);
+}
+
+#[test]
+fn isqrt_saturation_and_underflow_edges() {
+    // Saturation (r' == 2*s'), s^2 - 1 underflow, and odd active widths across L = 2..=64.
+    macro_rules! check_isqrt_edges {
+        ($L:expr, $W:expr) => {{
+            let max_u = Uint::<$L>::MAX;
+            let sm = max_u.isqrt();
+            let sm_sq: Uint<$W> = sm.widening_mul_to(sm);
+            assert!(sm_sq <= max_u.widen());
+            let sm1 = sm.widen::<$W>().checked_add(Uint::<$W>::ONE).unwrap();
+            assert!(max_u.widen::<$W>() < sm1.checked_mul(sm1).unwrap());
+
+            // Force s^2 - 1 underflow with high low half q = B^h - 1.
+            let mut s_limbs = [u64::MAX; $L];
+            for w in s_limbs.iter_mut().skip($L / 2) {
+                *w = 0;
+            }
+            s_limbs[$L / 2 - 1] = u64::MAX;
+            if $L >= 4 {
+                s_limbs[$L / 2 - 1] = (1u64 << 63) | 0x1234;
+            }
+            let s_cand = Uint::<$L>::from_limbs(s_limbs);
+            let sq_exact = s_cand.checked_mul(s_cand).unwrap();
+            let sq_minus_1 = sq_exact.checked_sub(Uint::<$L>::ONE).unwrap();
+            assert_eq!(sq_exact.isqrt(), s_cand);
+            assert_eq!(
+                sq_minus_1.isqrt(),
+                s_cand.checked_sub(Uint::<$L>::ONE).unwrap()
+            );
+        }};
+    }
+    check_isqrt_edges!(2, 4);
+    check_isqrt_edges!(3, 6);
+    check_isqrt_edges!(4, 8);
+    check_isqrt_edges!(5, 10);
+    check_isqrt_edges!(8, 16);
+    check_isqrt_edges!(9, 18);
+    check_isqrt_edges!(16, 32);
+    check_isqrt_edges!(17, 34);
+    check_isqrt_edges!(32, 64);
+    check_isqrt_edges!(33, 66);
+    check_isqrt_edges!(64, 128);
 
     // Regression: isqrt on L = 4, 9, 16, 33 (covers full-width Newton and active >= 9 precision doubling).
     for val in [
@@ -1030,6 +1214,50 @@ fn internals_variants_match_public_api() {
     let wide_q = Uint::<4>::from_limbs([1, 2, 3, 0]);
     let wide_n = wide_q.checked_mul(Uint::<4>::from_u64(5)).unwrap();
     assert!(internals::div_exact_knuth::<4, 2>(wide_n, Uint::<4>::from_u64(5)).is_none());
+
+    let a16 = Uint::<16>::from_limbs([0x1234_5678_9abc_def1; 16]);
+    let b16 = Uint::<16>::from_limbs([0xfedc_ba98_7654_3211; 16]);
+    assert_eq!(
+        internals::widening_mul_schoolbook(a16, b16),
+        a16.widening_mul(b16)
+    );
+    assert_eq!(
+        internals::widening_square_schoolbook(a16),
+        a16.widening_square()
+    );
+    assert_eq!(internals::div_rem_sbpi1(a16, Uint::<16>::ZERO), None);
+    assert_eq!(
+        internals::div_rem_sbpi1(Uint::<16>::ONE, a16),
+        Some((Uint::<16>::ZERO, Uint::<16>::ONE))
+    );
+    assert_eq!(
+        internals::div_rem_sbpi1(a16, Uint::<16>::from_u64(7)),
+        a16.checked_div_rem(Uint::<16>::from_u64(7))
+    );
+    let d2 = Uint::<16>::from_limbs({
+        let mut l = [0u64; 16];
+        l[0] = 5;
+        l[1] = 1u64 << 63;
+        l
+    });
+    assert_eq!(
+        internals::div_rem_sbpi1(d2, d2),
+        Some((Uint::<16>::ONE, Uint::<16>::ZERO))
+    );
+    assert_eq!(internals::div_rem_sbpi1(a16, d2), a16.checked_div_rem(d2));
+    let mut u2_only = [0u64; 16];
+    u2_only[0] = 9;
+    u2_only[1] = 3;
+    let mut d2_small = [0u64; 16];
+    d2_small[0] = 2;
+    d2_small[1] = 1;
+    assert_eq!(
+        internals::div_rem_sbpi1(
+            Uint::<16>::from_limbs(u2_only),
+            Uint::<16>::from_limbs(d2_small)
+        ),
+        Uint::<16>::from_limbs(u2_only).checked_div_rem(Uint::<16>::from_limbs(d2_small))
+    );
 }
 
 #[test]

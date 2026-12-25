@@ -6,7 +6,7 @@ use core::fmt::{self, Debug, Display, Formatter};
 use crate::Uint;
 use crate::div::div_exact_hensel_narrow;
 use crate::fmt::fmt_uint_dec;
-use crate::limb::{add_with_carry, high_u64, low_u64, sub_with_borrow, widen_u64};
+use crate::limb::{adc, add_with_carry, high_u64, low_u64, sub_with_borrow, widen_u64};
 
 /// Bit-casts a `u64` to `i64` in `const` context.
 #[inline]
@@ -36,17 +36,20 @@ const fn u128_to_i128_bits(x: u128) -> i128 {
     x as i128
 }
 
-/// Two's-complement negation of a little-endian `L`-limb array (`(!a) + 1`).
+/// Two's-complement negation of a little-endian `L`-limb array (`(!a) + 1`)
+/// in a single fused `adc` pass.
 #[inline]
 const fn twos_complement_neg<const L: usize>(a: [u64; L]) -> [u64; L] {
-    let mut inv = [0u64; L];
+    let mut out = [0u64; L];
+    let mut carry = true;
     let mut i = 0;
     while i < L {
-        inv[i] = !a[i];
+        let (sum, c) = adc(!a[i], 0, carry);
+        out[i] = sum;
+        carry = c;
         i += 1;
     }
-    let (res, _) = add_with_carry(inv, [0u64; L], true);
-    res
+    out
 }
 
 /// Fixed-width two's-complement signed integer stored as `L` little-endian
@@ -704,16 +707,20 @@ impl<const L: usize> Sint<L> {
     /// division by zero or `Self::MIN / -1`.
     #[must_use]
     pub const fn checked_div_rem_trunc(self, rhs: Self) -> Option<(Self, Self)> {
+        let lhs_neg = self.is_negative();
+        let rhs_neg = rhs.is_negative();
         let Some((q_mag, r_mag)) = self.unsigned_abs().checked_div_rem(rhs.unsigned_abs()) else {
             return None;
         };
-        let Some(q) = Self::from_signed_magnitude(q_mag, self.is_negative() != rhs.is_negative())
-        else {
+        let Some(q) = Self::from_signed_magnitude(q_mag, lhs_neg != rhs_neg) else {
             return None;
         };
-        // Since r_mag < |rhs| <= 2^(64*L - 1), r_mag <= Self::MAX always fits.
-        let Some(r) = Self::from_signed_magnitude(r_mag, self.is_negative()) else {
-            unreachable!();
+        // Since r_mag < |rhs| <= 2^(64*L - 1), r_mag <= Self::MAX always fits, and
+        // twos_complement_neg(0) == 0 so no zero branch is needed.
+        let r = if lhs_neg {
+            Self(twos_complement_neg(r_mag.0))
+        } else {
+            Self(r_mag.0)
         };
         Some((q, r))
     }
