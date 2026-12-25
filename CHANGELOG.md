@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-25
+
 ### Added
 
 - Initial `no_std`, zero-dependency, safe fixed-width integer foundation:
@@ -35,3 +37,6 @@ All notable changes to this project are documented here. The format follows
   (eliminating bounds checks and carry-compare chains), narrowed exact/word
   division helpers, and improved wide `isqrt` convergence.
   [#3](https://github.com/nanithefkuc/zlimb/issues/3).
+
+[Unreleased]: https://github.com/nanithefkuc/zlimb/compare/v0.1.0...v0
+[0.1.0]: https://github.com/nanithefkuc/zlimb/releases/tag/v0.1.0
