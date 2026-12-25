@@ -1158,15 +1158,127 @@ fn bench_256_ethnum_and_signed(c: &mut Criterion) {
     }
 }
 
+fn bench_signed_div_rem_width<const L: usize>(c: &mut Criterion, label: &str) {
+    let mut rng = SplitMix64::new(0x8888_9999_aaaa_bbbb ^ u64::try_from(L).unwrap());
+    let half = L / 2;
+    let pairs: Vec<([u64; L], [u64; L])> = (0..BATCH)
+        .map(|i| {
+            let mut a = rng.limbs::<L>();
+            let mut b_mag = [0u64; L];
+            for limb in b_mag.iter_mut().take(half) {
+                *limb = rng.next();
+            }
+            b_mag[half - 1] |= 1u64 << 60;
+            if i % 2 == 1 {
+                let sb = Sint::<L>::from_twos_complement_limbs(b_mag)
+                    .checked_neg()
+                    .unwrap();
+                b_mag = sb.to_twos_complement_limbs();
+            }
+            if i % 3 == 0 {
+                a[L - 1] |= 1u64 << 63;
+            } else {
+                a[L - 1] &= u64::MAX >> 1;
+            }
+            (a, b_mag)
+        })
+        .collect();
+
+    let z_in: Vec<_> = pairs
+        .iter()
+        .map(|&(a, b)| {
+            (
+                Sint::<L>::from_twos_complement_limbs(a),
+                Sint::<L>::from_twos_complement_limbs(b),
+            )
+        })
+        .collect();
+    let b_in: Vec<_> = pairs
+        .iter()
+        .map(|&(a, b)| {
+            (
+                BInt::<L>::from_bits(BUint::<L>::from_digits(a)),
+                BInt::<L>::from_bits(BUint::<L>::from_digits(b)),
+            )
+        })
+        .collect();
+    let cb_in: Vec<_> = pairs
+        .iter()
+        .map(|&(a, b)| {
+            (
+                CbInt::<L>::from_words(a),
+                CbNonZero::new(CbInt::<L>::from_words(b)).unwrap(),
+            )
+        })
+        .collect();
+
+    for i in 0..BATCH {
+        let (zq, zr) = z_in[i].0.checked_div_rem_trunc(z_in[i].1).unwrap();
+        let (bq, br) = b_in[i].0.div_rem(&b_in[i].1);
+        let (cbq_opt, cbr) = cb_in[i].0.checked_div_rem_vartime(&cb_in[i].1);
+        let cbq = cbq_opt.unwrap();
+        assert_eq!(zq.as_twos_complement_limbs(), bq.to_bits().digits());
+        assert_eq!(zr.as_twos_complement_limbs(), br.to_bits().digits());
+        assert_eq!(zq.to_twos_complement_limbs(), cbq.to_words());
+        assert_eq!(zr.to_twos_complement_limbs(), cbr.to_words());
+    }
+
+    let mut group = c.benchmark_group(format!("signed_div_rem_trunc/{label}"));
+    group.throughput(Throughput::Elements(BATCH_U64));
+    group.bench_function("zlimb", |bencher| {
+        bencher.iter(|| {
+            let mut acc = 0u64;
+            for &(a, b) in &z_in {
+                if let Some((q, r)) = black_box(a).checked_div_rem_trunc(black_box(b)) {
+                    acc ^= q.as_twos_complement_limbs()[0] ^ r.as_twos_complement_limbs()[0];
+                }
+            }
+            black_box(acc)
+        });
+    });
+    group.bench_function("bnum", |bencher| {
+        bencher.iter(|| {
+            let mut acc = 0u64;
+            for &(a, b) in &b_in {
+                let (q, r) = black_box(a).div_rem(&black_box(b));
+                acc ^= q.to_bits().digits()[0] ^ r.to_bits().digits()[0];
+            }
+            black_box(acc)
+        });
+    });
+    group.bench_function("crypto-bigint-vt", |bencher| {
+        bencher.iter(|| {
+            let mut acc = 0u64;
+            for &(a, b) in &cb_in {
+                let (q_opt, r) = black_box(a).checked_div_rem_vartime(&black_box(b));
+                if bool::from(q_opt.is_some()) {
+                    let q = q_opt.unwrap();
+                    acc ^= q.to_words()[0] ^ r.to_words()[0];
+                }
+            }
+            black_box(acc)
+        });
+    });
+    group.finish();
+}
+
 fn benches(c: &mut Criterion) {
     bench_unsigned_suite::<2, 128, 4, 256>(c, "L2_128b");
     bench_unsigned_suite::<4, 256, 8, 512>(c, "L4_256b");
     bench_unsigned_suite::<8, 512, 16, 1024>(c, "L8_512b");
     bench_unsigned_suite::<16, 1024, 32, 2048>(c, "L16_1024b");
+    bench_unsigned_suite::<32, 2048, 64, 4096>(c, "L32_2048b");
+    bench_unsigned_suite::<64, 4096, 128, 8192>(c, "L64_4096b");
 
     bench_div_exact_narrow::<4, 256, 2, 128>(c, "L4_to_L2");
     bench_div_exact_narrow::<8, 512, 4, 256>(c, "L8_to_L4");
     bench_div_exact_narrow::<16, 1024, 8, 512>(c, "L16_to_L8");
+    bench_div_exact_narrow::<32, 2048, 16, 1024>(c, "L32_to_L16");
+    bench_div_exact_narrow::<64, 4096, 32, 2048>(c, "L64_to_L32");
+
+    bench_signed_div_rem_width::<16>(c, "L16_1024b");
+    bench_signed_div_rem_width::<32>(c, "L32_2048b");
+    bench_signed_div_rem_width::<64>(c, "L64_4096b");
 
     bench_256_ethnum_and_signed(c);
 }
